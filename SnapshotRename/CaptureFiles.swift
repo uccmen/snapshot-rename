@@ -1,27 +1,17 @@
 import Darwin
 import Foundation
 
-enum CaptureKind: Sendable {
-    case screenshot
-    case recording
-
-    var title: String { self == .screenshot ? "Screenshot" : "Screen Recording" }
-    var fileExtension: String { self == .screenshot ? "png" : "mov" }
-}
-
 struct StagedCapture: Sendable {
     let file: URL
-    let kind: CaptureKind
     let date: Date
 
-    init(kind: CaptureKind, stagingFolder: URL? = nil) throws {
-        self.kind = kind
+    init(stagingFolder: URL? = nil) throws {
         self.date = Date()
         let directory = try (stagingFolder ?? CaptureFiles.stagingFolder()).appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
         )
-        self.file = directory.appending(path: "Capture.\(kind.fileExtension)")
+        self.file = directory.appending(path: "Capture.png")
     }
 
     func discard() {
@@ -36,7 +26,6 @@ struct StagedCapture: Sendable {
 
 struct SavedCapture: Sendable, Equatable {
     let file: URL
-    let kind: CaptureKind
     let identity: FileIdentity?
 }
 
@@ -75,8 +64,7 @@ enum CaptureFiles {
         let firstLine = value.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         let normalized = firstLine.precomposedStringWithCanonicalMapping.lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`")))
-        let stem = [".png", ".mov"].first { normalized.hasSuffix($0) }
-            .map { normalized.dropLast($0.count) } ?? normalized[...]
+        let stem = normalized.hasSuffix(".png") ? normalized.dropLast(4) : normalized[...]
         let words = stem.split { !$0.isLetter && !$0.isNumber }
         let slug = words.joined(separator: "-")
         var title = ""
@@ -91,12 +79,11 @@ enum CaptureFiles {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    static func fallbackTitle(for kind: CaptureKind, date: Date) -> String {
+    static func fallbackTitle(for date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss"
-        let prefix = kind == .screenshot ? "screenshot" : "screen-recording"
-        return "\(prefix)-\(formatter.string(from: date))"
+        return "screenshot-\(formatter.string(from: date))"
     }
 
     static func save(_ capture: StagedCapture, to folder: URL) throws -> SavedCapture {
@@ -104,15 +91,15 @@ enum CaptureFiles {
             var marked: UInt8 = 1
             _ = setxattr(path, appCaptureAttribute, &marked, 1, 0, XATTR_NOFOLLOW)
         }
-        let name = fallbackTitle(for: capture.kind, date: capture.date)
+        let name = fallbackTitle(for: capture.date)
         let saved: SavedCapture
         do {
-            saved = try move(capture.file, kind: capture.kind, named: name, extension: capture.kind.fileExtension, to: folder)
+            saved = try move(capture.file, named: name, extension: capture.file.pathExtension, to: folder)
         } catch let error as POSIXError where error.code == .EXDEV {
             let copy = folder.appending(path: ".snapshot-rename-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: copy) }
             try FileManager.default.copyItem(at: capture.file, to: copy)
-            saved = try move(copy, kind: capture.kind, named: name, extension: capture.kind.fileExtension, to: folder)
+            saved = try move(copy, named: name, extension: capture.file.pathExtension, to: folder)
         }
         capture.discard()
         return saved
@@ -120,7 +107,7 @@ enum CaptureFiles {
 
     static func rename(_ capture: SavedCapture, title: String) throws -> SavedCapture {
         guard let name = cleanTitle(title), let identity = capture.identity else { return capture }
-        return try move(capture.file, kind: capture.kind, named: name,
+        return try move(capture.file, named: name,
                         extension: capture.file.pathExtension, to: capture.file.deletingLastPathComponent(), matching: identity)
     }
 
@@ -129,7 +116,7 @@ enum CaptureFiles {
               let identity = FileIdentity(file),
               hasAttribute("com.apple.metadata:kMDItemIsScreenCapture", at: file),
               !hasAttribute(appCaptureAttribute, at: file) else { return nil }
-        return SavedCapture(file: file, kind: .screenshot, identity: identity)
+        return SavedCapture(file: file, identity: identity)
     }
 
     private static func hasAttribute(_ name: String, at file: URL) -> Bool {
@@ -137,7 +124,7 @@ enum CaptureFiles {
     }
 
     private static func move(
-        _ source: URL, kind: CaptureKind, named name: String, extension fileExtension: String,
+        _ source: URL, named name: String, extension fileExtension: String,
         to folder: URL, matching expected: FileIdentity? = nil
     ) throws -> SavedCapture {
         let identity = FileIdentity(source)
@@ -146,7 +133,7 @@ enum CaptureFiles {
             if let expected, FileIdentity(source) != expected { throw POSIXError(.ENOENT) }
             let stem = index == 1 ? name : "\(name)-\(index)"
             let destination = folder.appending(path: "\(stem).\(fileExtension)")
-            if source == destination { return SavedCapture(file: source, kind: kind, identity: identity) }
+            if source == destination { return SavedCapture(file: source, identity: identity) }
             let result = source.withUnsafeFileSystemRepresentation { from in
                 destination.withUnsafeFileSystemRepresentation { to in
                     renameatx_np(AT_FDCWD, from, AT_FDCWD, to, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
@@ -154,7 +141,7 @@ enum CaptureFiles {
             }
             switch result {
             case 0:
-                return SavedCapture(file: destination, kind: kind, identity: identity)
+                return SavedCapture(file: destination, identity: identity)
             case EEXIST:
                 index += 1
             default:

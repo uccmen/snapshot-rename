@@ -9,19 +9,13 @@ final class CaptureController {
 
     enum Phase {
         case ready
-        case selecting
         case capturing
-        case recording
-        case finishing
         case saving
 
         var label: String {
             switch self {
             case .ready: "Ready"
-            case .selecting: "Select a recording area…"
             case .capturing: "Capturing screenshot…"
-            case .recording: "Recording screen"
-            case .finishing: "Finishing recording…"
             case .saving: "Saving capture…"
             }
         }
@@ -39,8 +33,6 @@ final class CaptureController {
 
     private let shortcuts = Shortcuts()
     private let nativeWatcher = NativeCaptureWatcher()
-    private let picker = RegionPicker()
-    private var recorder: ScreenRecording?
     private var captureMenuIsOpen = false
     private var selectedMenuAction: (() -> Void)?
 
@@ -68,7 +60,7 @@ final class CaptureController {
         reloadShortcuts()
         if watchesNativeCaptures {
             nativeWatcher.start { [weak self] capture in
-                Self.logger.notice("Detected a macOS \(capture.kind.title, privacy: .public).")
+                Self.logger.notice("Detected a macOS screenshot.")
                 self?.nameCapture(capture)
             }
         }
@@ -102,21 +94,10 @@ final class CaptureController {
     }
 
     func showCaptureMenu() {
-        if phase == .recording {
-            stopRecording()
-            return
-        }
-        if phase == .selecting {
-            picker.cancel()
-            return
-        }
         guard canCapture else { return }
         let menu = NSMenu(title: "Capture")
         menu.addItem(menuItem("Capture Area or Window", #selector(captureAreaOrWindow)))
         menu.addItem(menuItem("Capture Main Display", #selector(captureMainDisplay)))
-        menu.addItem(.separator())
-        menu.addItem(menuItem("Record Area", #selector(recordArea)))
-        menu.addItem(menuItem("Record Display Under Pointer", #selector(recordDisplay)))
         captureMenuIsOpen = true
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         captureMenuIsOpen = false
@@ -139,14 +120,6 @@ final class CaptureController {
         selectedMenuAction = { [weak self] in self?.takeScreenshot(mainDisplay: true) }
     }
 
-    @objc private func recordArea() {
-        selectedMenuAction = { [weak self] in self?.beginRecording(selectArea: true) }
-    }
-
-    @objc private func recordDisplay() {
-        selectedMenuAction = { [weak self] in self?.beginRecording(selectArea: false) }
-    }
-
     func takeScreenshot(mainDisplay: Bool = false) {
         guard canCapture else { return }
         error = nil
@@ -154,7 +127,7 @@ final class CaptureController {
         Task {
             var capture: StagedCapture?
             do {
-                let staged = try StagedCapture(kind: .screenshot)
+                let staged = try StagedCapture()
                 capture = staged
                 if mainDisplay { try await Task.sleep(for: .milliseconds(150)) }
                 if try await ScreenshotCapture.take(mainDisplay: mainDisplay, to: staged.file) {
@@ -168,69 +141,6 @@ final class CaptureController {
                 report(error)
             }
         }
-    }
-
-    func beginRecording(selectArea: Bool) {
-        guard canCapture else { return }
-        error = nil
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-            error = "Allow Snapshot Rename in Privacy & Security → Screen & System Audio Recording, then reopen the app."
-            return
-        }
-        phase = selectArea ? .selecting : .capturing
-        Task {
-            let area: RecordingArea?
-            if selectArea {
-                area = await picker.select()
-            } else {
-                let point = NSEvent.mouseLocation
-                area = (NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main)
-                    .flatMap { RecordingArea(screen: $0) }
-            }
-            guard let area else {
-                phase = .ready
-                return
-            }
-            phase = .capturing
-            var capture: StagedCapture?
-            do {
-                let staged = try StagedCapture(kind: .recording)
-                capture = staged
-                let recording = try await ScreenRecording(area: area, file: staged.file)
-                try await recording.start()
-                recorder = recording
-                phase = .recording
-
-                for await result in recording.results {
-                    recorder = nil
-                    try result.get()
-                    await save(staged)
-                }
-            } catch {
-                recorder = nil
-                capture?.discardIfEmpty()
-                report(error)
-            }
-        }
-    }
-
-    func stopRecording() {
-        guard phase == .recording, let recorder else { return }
-        phase = .finishing
-        Task {
-            do {
-                try await recorder.stop()
-            } catch {
-                if self.recorder === recorder {
-                    phase = .recording
-                    self.error = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    func cancelSelection() {
-        picker.cancel()
     }
 
     func retrySave() {

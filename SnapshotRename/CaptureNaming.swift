@@ -1,4 +1,3 @@
-import AVFoundation
 import FoundationModels
 import ImageIO
 import OSLog
@@ -23,17 +22,20 @@ enum CaptureNaming {
         var fallback: String?
         let (results, result) = AsyncStream<NamingEvent>.makeStream()
         let naming = Task {
-            let images = await frames(from: capture)
+            guard let image = thumbnail(from: capture.file) else {
+                result.yield(.finished(nil))
+                return
+            }
             guard !Task.isCancelled else { return }
-            var text = images.flatMap { readText(in: $0, level: .fast) }
+            var text = readText(in: image, level: .fast)
             if recognizedTitle(from: text) == nil, !Task.isCancelled {
-                text = images.flatMap { readText(in: $0, level: .accurate) }
+                text = readText(in: image, level: .accurate)
             }
             if let title = recognizedTitle(from: text) {
                 result.yield(.recognizedTitle(title))
             }
             guard !Task.isCancelled else { return }
-            let title = await suggestedTitle(images, text: text, kind: capture.kind)
+            let title = await suggestedTitle(image, text: text)
             result.yield(.finished(title))
         }
         let deadline = Task {
@@ -55,12 +57,12 @@ enum CaptureNaming {
     }
 
     @concurrent
-    private static func suggestedTitle(_ images: [CGImage], text: [String], kind: CaptureKind) async -> String? {
-        if !text.isEmpty, let title = try? await modelTitle([], kind: kind, text: text) {
+    private static func suggestedTitle(_ image: CGImage, text: [String]) async -> String? {
+        if !text.isEmpty, let title = try? await modelTitle(text: text) {
             return title
         }
-        guard !Task.isCancelled, !images.isEmpty else { return nil }
-        return try? await modelTitle(images, kind: kind)
+        guard !Task.isCancelled else { return nil }
+        return try? await modelTitle(image: image)
     }
 
     private static func recognizedTitle(from text: [String]) -> String? {
@@ -72,7 +74,7 @@ enum CaptureNaming {
     }
 
     private static func modelTitle(
-        _ frames: [CGImage], kind: CaptureKind, text: [String] = []
+        image: CGImage? = nil, text: [String] = []
     ) async throws -> String? {
         guard SystemLanguageModel.default.isAvailable else { return nil }
         let session = LanguageModelSession(instructions: """
@@ -95,18 +97,16 @@ enum CaptureNaming {
             CI pipeline cannot trigger another pipeline due to missing permission → downstream pipeline permission error
             Calendar grid showing a week of planned leave → team vacation calendar
             """)
-        if #available(macOS 27.0, *), !frames.isEmpty {
+        if #available(macOS 27.0, *), let image {
             let response = try await session.respond(generating: SuggestedName.self) {
-                "Name this \(kind.title.lowercased()). For a recording, the images are frames from the same clip in order."
-                for image in frames {
-                    Attachment(image)
-                }
+                "Name this screenshot."
+                Attachment(image)
             }
             return validatedTitle(response.content.title)
         }
         guard !text.isEmpty else { return nil }
         let response = try await session.respond(generating: SuggestedName.self) {
-            "Name this \(kind.title.lowercased()) using its visible text."
+            "Name this screenshot using its visible text."
             String(text.prefix(24).joined(separator: "\n").prefix(1700))
         }
         return validatedTitle(response.content.title)
@@ -147,35 +147,12 @@ enum CaptureNaming {
         }.prefix(16).map(\.0)
     }
 
-    private static func frames(from capture: SavedCapture) async -> [CGImage] {
-        switch capture.kind {
-        case .screenshot:
-            guard let source = CGImageSourceCreateWithURL(capture.file as CFURL, nil),
-                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 1600
-                  ] as CFDictionary) else { return [] }
-            return [image]
-        case .recording:
-            let asset = AVURLAsset(url: capture.file)
-            guard let duration = try? await asset.load(.duration),
-                  duration.seconds.isFinite, duration.seconds > 0 else { return [] }
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 1280, height: 1280)
-            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 4)
-            generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 4)
-
-            let fractions = duration.seconds < 2 ? [0.5] : [0.15, 0.50, 0.85]
-            var images: [CGImage] = []
-            for fraction in fractions {
-                let time = CMTime(seconds: duration.seconds * fraction, preferredTimescale: 600)
-                if let frame = try? await generator.image(at: time) {
-                    images.append(frame.image)
-                }
-            }
-            return images
-        }
+    private static func thumbnail(from file: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1600
+        ] as CFDictionary)
     }
 }

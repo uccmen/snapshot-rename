@@ -7,9 +7,7 @@ struct SnapshotRenameApp: App {
 
     var body: some Scene {
         let controller = delegate.controller
-        MenuBarExtra(
-            "Snapshot Rename", systemImage: controller.phase == .recording ? "record.circle.fill" : "camera.viewfinder"
-        ) {
+        MenuBarExtra("Snapshot Rename", systemImage: "camera.viewfinder") {
             CaptureMenu(controller: controller)
         }
     }
@@ -45,20 +43,11 @@ private struct CaptureMenu: View {
         if let error = controller.error {
             Text(error)
         }
-        if controller.phase == .recording {
-            Button("Stop Recording", action: controller.stopRecording)
-        } else if controller.phase == .selecting {
-            Button("Cancel Selection", action: controller.cancelSelection)
-        } else {
-            Group {
-                Button("Capture Area or Window") { controller.takeScreenshot() }
-                Button("Capture Main Display") { controller.takeScreenshot(mainDisplay: true) }
-                Divider()
-                Button("Record Area") { controller.beginRecording(selectArea: true) }
-                Button("Record Display Under Pointer") { controller.beginRecording(selectArea: false) }
-            }
-            .disabled(!controller.canCapture)
+        Group {
+            Button("Capture Area or Window") { controller.takeScreenshot() }
+            Button("Capture Main Display") { controller.takeScreenshot(mainDisplay: true) }
         }
+        .disabled(!controller.canCapture)
         Divider()
         if let lastSaved = controller.lastSaved {
             Button("Reveal Last Capture") {
