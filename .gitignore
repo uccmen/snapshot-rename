@@ -1,0 +1,13 @@
+.DS_Store
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+LocalSigning.xcconfig
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.pem
+*.key
+.env
+.env.*
